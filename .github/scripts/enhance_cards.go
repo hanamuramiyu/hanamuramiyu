@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -9,11 +11,13 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,6 +30,100 @@ var paletteReplacements = [][2]string{
 	{"#8b949e", "#D5C4B4"},
 	{"#77909c", "#EBE4DC"},
 	{"#40c463", "#D5C4B4"},
+}
+
+var extToLang = map[string]string{
+	".go":         "Go",
+	".ts":         "TypeScript",
+	".tsx":        "TypeScript",
+	".mts":        "TypeScript",
+	".cts":        "TypeScript",
+	".js":         "JavaScript",
+	".jsx":        "JavaScript",
+	".mjs":        "JavaScript",
+	".cjs":        "JavaScript",
+	".svelte":     "Svelte",
+	".py":         "Python",
+	".pyw":        "Python",
+	".java":       "Java",
+	".css":        "CSS",
+	".scss":       "CSS",
+	".sass":       "CSS",
+	".less":       "CSS",
+	".html":       "HTML",
+	".htm":        "HTML",
+	".sh":         "Shell",
+	".bash":       "Shell",
+	".zsh":        "Shell",
+	".sql":        "PLpgSQL",
+	".pgsql":      "PLpgSQL",
+	".rs":         "Rust",
+	".c":          "C",
+	".h":          "C",
+	".cpp":        "C++",
+	".cc":         "C++",
+	".cxx":        "C++",
+	".hpp":        "C++",
+	".hh":         "C++",
+	".hxx":        "C++",
+	".cs":         "C#",
+	".rb":         "Ruby",
+	".php":        "PHP",
+	".kt":         "Kotlin",
+	".kts":        "Kotlin",
+	".swift":      "Swift",
+	".dart":       "Dart",
+	".vue":        "Vue",
+	".lua":        "Lua",
+	".zig":        "Zig",
+	".glsl":       "GLSL",
+	".vert":       "GLSL",
+	".frag":       "GLSL",
+	".dockerfile": "Dockerfile",
+}
+
+var defaultLangColors = map[string]string{
+	"Go":         "#00ADD8",
+	"TypeScript": "#3178c6",
+	"JavaScript": "#f1e05a",
+	"Svelte":     "#ff3e00",
+	"Python":     "#3572A5",
+	"Java":       "#b07219",
+	"CSS":        "#663399",
+	"HTML":       "#e34c26",
+	"Shell":      "#89e051",
+	"PLpgSQL":    "#336790",
+	"Rust":       "#dea584",
+	"C":          "#555555",
+	"C++":        "#f34b7d",
+	"C#":         "#178600",
+	"Ruby":       "#701516",
+	"PHP":        "#4F5D95",
+	"Kotlin":     "#A97BFF",
+	"Swift":      "#F05138",
+	"Dart":       "#00B4AB",
+	"Vue":        "#41b883",
+	"Lua":        "#000080",
+	"Zig":        "#ec915c",
+	"GLSL":       "#5686a5",
+	"Dockerfile": "#384d54",
+}
+
+var ignoredPathSegments = []string{
+	"node_modules",
+	"dist",
+	"build",
+	"vendor",
+	".svelte-kit",
+	"target",
+	"__pycache__",
+}
+
+var ignoredPathSuffixes = []string{
+	".min.js",
+	".min.css",
+	".d.ts",
+	".map",
 }
 
 type langNode struct {
@@ -336,6 +434,184 @@ func fetchAllReposAndStats(token, username string) (map[string]repoNode, map[str
 	return ownAndCollab, allRepos, contributedTotal, calendarDays, nil
 }
 
+func classifyFile(path string) string {
+	norm := strings.ReplaceAll(strings.ToLower(path), "\\", "/")
+	for _, seg := range strings.Split(norm, "/") {
+		for _, ignored := range ignoredPathSegments {
+			if seg == ignored {
+				return ""
+			}
+		}
+	}
+	for _, suffix := range ignoredPathSuffixes {
+		if strings.HasSuffix(norm, suffix) {
+			return ""
+		}
+	}
+	ext := filepath.Ext(norm)
+	if lang, ok := extToLang[ext]; ok {
+		return lang
+	}
+	return ""
+}
+
+func parseAuthorEmails(raw, username string) map[string]bool {
+	emails := make(map[string]bool)
+	if strings.TrimSpace(raw) == "" {
+		raw = "miyuhanamura@gmail.com"
+	}
+	for _, part := range strings.Split(raw, ",") {
+		e := strings.ToLower(strings.TrimSpace(part))
+		if e != "" {
+			emails[e] = true
+		}
+	}
+	if username != "" {
+		emails[strings.ToLower(username)+"@users.noreply.github.com"] = true
+	}
+	return emails
+}
+
+func emailMatches(email string, allowed map[string]bool, username string) bool {
+	e := strings.ToLower(strings.TrimSpace(email))
+	if allowed[e] {
+		return true
+	}
+	if username != "" {
+		suffix := "+" + strings.ToLower(username) + "@users.noreply.github.com"
+		if strings.HasSuffix(e, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func scanRepoCommits(token, nameWithOwner, username string, allowed map[string]bool) (map[string]int, int, error) {
+	dir, err := os.MkdirTemp("", "hm-repo-*")
+	if err != nil {
+		return nil, 0, err
+	}
+	defer os.RemoveAll(dir)
+
+	auth := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	header := "http.https://github.com/.extraheader=AUTHORIZATION: basic " + auth
+	url := "https://github.com/" + nameWithOwner + ".git"
+
+	cloneCmd := exec.Command("git", "-c", header, "clone", "--bare", "--filter=blob:none", "--no-checkout", "--quiet", url, dir)
+	cloneCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if out, err := cloneCmd.CombinedOutput(); err != nil {
+		msg := strings.ReplaceAll(string(out), token, "***")
+		return nil, 0, fmt.Errorf("clone %s: %v: %s", nameWithOwner, err, strings.TrimSpace(msg))
+	}
+
+	headCmd := exec.Command("git", "--git-dir="+dir, "rev-parse", "--verify", "HEAD")
+	if err := headCmd.Run(); err != nil {
+		return map[string]int{}, 0, nil
+	}
+
+	logCmd := exec.Command("git", "--git-dir="+dir, "log", "--no-merges", "--format=__COMMIT__%ae", "--name-only")
+	stdout, err := logCmd.StdoutPipe()
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := logCmd.Start(); err != nil {
+		return nil, 0, err
+	}
+
+	counts := make(map[string]int)
+	matchedCommits := 0
+	var currentMatch bool
+	var currentLangs map[string]bool
+
+	flush := func() {
+		if currentMatch && len(currentLangs) > 0 {
+			for lang := range currentLangs {
+				counts[lang]++
+			}
+		}
+	}
+
+	scanner := bufio.NewScanner(stdout)
+	buf := make([]byte, 0, 64*1024)
+	scanner.Buffer(buf, 1024*1024)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "__COMMIT__") {
+			flush()
+			email := strings.TrimPrefix(line, "__COMMIT__")
+			currentMatch = emailMatches(email, allowed, username)
+			if currentMatch {
+				matchedCommits++
+				currentLangs = make(map[string]bool)
+			} else {
+				currentLangs = nil
+			}
+			continue
+		}
+		if !currentMatch || line == "" {
+			continue
+		}
+		if lang := classifyFile(line); lang != "" {
+			currentLangs[lang] = true
+		}
+	}
+	flush()
+	if err := scanner.Err(); err != nil {
+		_ = logCmd.Wait()
+		return nil, 0, err
+	}
+	if err := logCmd.Wait(); err != nil {
+		return nil, 0, err
+	}
+	return counts, matchedCommits, nil
+}
+
+func collectCommitLanguages(token, username string, allRepos map[string]repoNode, allowed map[string]bool) (map[string]int, int, int, int) {
+	names := make([]string, 0, len(allRepos))
+	for name := range allRepos {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	const workers = 6
+	jobs := make(chan string, len(names))
+	for _, n := range names {
+		jobs <- n
+	}
+	close(jobs)
+
+	var mu sync.Mutex
+	totals := make(map[string]int)
+	totalCommits := 0
+	okCount := 0
+	failCount := 0
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for name := range jobs {
+				counts, matched, err := scanRepoCommits(token, name, username, allowed)
+				mu.Lock()
+				if err != nil {
+					failCount++
+					fmt.Fprintf(os.Stderr, "skip %s: %v\n", name, err)
+				} else {
+					okCount++
+					totalCommits += matched
+					for lang, c := range counts {
+						totals[lang] += c
+					}
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	return totals, totalCommits, okCount, failCount
+}
+
 func donutArcPath(startAngle, endAngle, outerR, innerR float64) string {
 	span := endAngle - startAngle
 	if span >= 2*math.Pi-1e-6 {
@@ -364,26 +640,27 @@ func donutArcPath(startAngle, endAngle, outerR, innerR float64) string {
 	)
 }
 
-func buildReposPerLanguageSVG(allRepos map[string]repoNode) string {
-	totals := make(map[string]*langTotal)
+func buildLangColors(allRepos map[string]repoNode) map[string]string {
+	colors := make(map[string]string, len(defaultLangColors))
+	for k, v := range defaultLangColors {
+		colors[k] = v
+	}
 	for _, repo := range allRepos {
 		for _, edge := range repo.Languages.Edges {
-			color := edge.Node.Color
-			if color == "" {
-				color = "#586e75"
+			if edge.Node.Name != "" && edge.Node.Color != "" {
+				colors[edge.Node.Name] = edge.Node.Color
 			}
-			entry, ok := totals[edge.Node.Name]
-			if !ok {
-				entry = &langTotal{Name: edge.Node.Name, Color: color}
-				totals[edge.Node.Name] = entry
-			}
-			entry.Value += edge.Size
 		}
 	}
+	return colors
+}
 
-	var list []langTotal
+func topLanguages(totals map[string]*langTotal) []langTotal {
+	list := make([]langTotal, 0, len(totals))
 	for _, item := range totals {
-		list = append(list, *item)
+		if item.Value > 0 {
+			list = append(list, *item)
+		}
 	}
 	sort.Slice(list, func(i, j int) bool {
 		if list[i].Value != list[j].Value {
@@ -397,7 +674,10 @@ func buildReposPerLanguageSVG(allRepos map[string]repoNode) string {
 	if len(list) == 0 {
 		list = []langTotal{{Name: "None", Value: 1, Color: "#586e75"}}
 	}
+	return list
+}
 
+func buildDonutLanguageSVG(title string, list []langTotal) string {
 	total := 0
 	for _, item := range list {
 		total += item.Value
@@ -424,11 +704,43 @@ func buildReposPerLanguageSVG(allRepos map[string]repoNode) string {
 		"<style>* {\n          font-family: 'Segoe UI', Ubuntu, \"Helvetica Neue\", Sans-Serif\n        }</style>" +
 		`<g class="gpsc-root">` +
 		`<rect x="1" y="1" rx="5" ry="5" height="99%" width="99.41176470588235%" stroke="#2C2825" stroke-width="1" fill="#141211" stroke-opacity="1"></rect>` +
-		`<text x="30" y="40" class="gpsc-item" style="--gpsc-i: 0; font-size: 22px; fill: #D5C4B4;">Top Languages by Repo</text>` +
+		fmt.Sprintf(`<text x="30" y="40" class="gpsc-item" style="--gpsc-i: 0; font-size: 22px; fill: #D5C4B4;">%s</text>`, html.EscapeString(title)) +
 		`<g transform="translate(0,40)">` +
 		`<g transform="translate(40,0)">` + rects.String() + texts.String() + `</g>` +
 		`<g transform="translate( 230, 80 )">` + arcs.String() + `</g>` +
 		`</g></g></svg>`
+}
+
+func buildReposPerLanguageSVG(allRepos map[string]repoNode) string {
+	totals := make(map[string]*langTotal)
+	for _, repo := range allRepos {
+		for _, edge := range repo.Languages.Edges {
+			color := edge.Node.Color
+			if color == "" {
+				color = "#586e75"
+			}
+			entry, ok := totals[edge.Node.Name]
+			if !ok {
+				entry = &langTotal{Name: edge.Node.Name, Color: color}
+				totals[edge.Node.Name] = entry
+			}
+			entry.Value += edge.Size
+		}
+	}
+	return buildDonutLanguageSVG("Top Languages by Repo", topLanguages(totals))
+}
+
+func buildCommitsPerLanguageSVG(commitTotals map[string]int, colors map[string]string) (string, []langTotal) {
+	totals := make(map[string]*langTotal, len(commitTotals))
+	for name, count := range commitTotals {
+		color := colors[name]
+		if color == "" {
+			color = "#586e75"
+		}
+		totals[name] = &langTotal{Name: name, Value: count, Color: color}
+	}
+	list := topLanguages(totals)
+	return buildDonutLanguageSVG("Top Languages by Commit", list), list
 }
 
 func buildCommitsLast90DaysSVG(days []calendarDay) string {
@@ -588,6 +900,19 @@ func main() {
 	}
 
 	if err := os.WriteFile(filepath.Join(outputDir, "1-repos-per-language.svg"), []byte(buildReposPerLanguageSVG(allRepos)), 0644); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+
+	allowedEmails := parseAuthorEmails(os.Getenv("COMMIT_AUTHOR_EMAILS"), username)
+	colors := buildLangColors(allRepos)
+	commitTotals, matchedCommits, okRepos, failRepos := collectCommitLanguages(token, username, allRepos, allowedEmails)
+	commitSVG, topCommit := buildCommitsPerLanguageSVG(commitTotals, colors)
+	fmt.Printf("repos=%d ok=%d fail=%d commits=%d\n", len(allRepos), okRepos, failRepos, matchedCommits)
+	for _, item := range topCommit {
+		fmt.Printf("commit_lang %s %d\n", item.Name, item.Value)
+	}
+	if err := os.WriteFile(filepath.Join(outputDir, "2-most-commit-language.svg"), []byte(commitSVG), 0644); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
