@@ -498,6 +498,7 @@ func scanRepoCommits(token, nameWithOwner, username string, allowed map[string]b
 	url := "https://github.com/" + nameWithOwner + ".git"
 
 	cloneCmd := exec.Command("git", "-c", header, "clone", "--bare", "--filter=blob:none", "--no-checkout", "--quiet", url, dir)
+	cloneCmd.Dir = os.TempDir()
 	cloneCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if out, err := cloneCmd.CombinedOutput(); err != nil {
 		msg := strings.ReplaceAll(string(out), token, "***")
@@ -505,11 +506,16 @@ func scanRepoCommits(token, nameWithOwner, username string, allowed map[string]b
 	}
 
 	headCmd := exec.Command("git", "--git-dir="+dir, "rev-parse", "--verify", "HEAD")
+	headCmd.Dir = os.TempDir()
 	if err := headCmd.Run(); err != nil {
 		return map[string]int{}, 0, nil
 	}
 
-	logCmd := exec.Command("git", "--git-dir="+dir, "log", "--no-merges", "--format=__COMMIT__%ae", "--name-only")
+	logCmd := exec.Command("git", "-c", header, "--git-dir="+dir, "log", "--no-merges", "--format=__COMMIT__%ae", "--name-only")
+	logCmd.Dir = os.TempDir()
+	logCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	var logStderr bytes.Buffer
+	logCmd.Stderr = &logStderr
 	stdout, err := logCmd.StdoutPipe()
 	if err != nil {
 		return nil, 0, err
@@ -561,7 +567,8 @@ func scanRepoCommits(token, nameWithOwner, username string, allowed map[string]b
 		return nil, 0, err
 	}
 	if err := logCmd.Wait(); err != nil {
-		return nil, 0, err
+		msg := strings.ReplaceAll(logStderr.String(), token, "***")
+		return nil, 0, fmt.Errorf("log %s: %v: %s", nameWithOwner, err, strings.TrimSpace(msg))
 	}
 	return counts, matchedCommits, nil
 }
